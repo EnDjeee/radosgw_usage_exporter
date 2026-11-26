@@ -2,16 +2,26 @@
 # -*- coding: utf-8 -*-
 
 import time
+import threading
 import requests
 import warnings
 import logging
 import json
 import argparse
 import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from awsauth import S3Auth
 from prometheus_client import start_http_server
 from collections import defaultdict, Counter
 from prometheus_client.core import GaugeMetricFamily, CounterMetricFamily, REGISTRY
+
+# rgw_list_buckets_max_entries default: the RGW returns at most this many
+# buckets per admin/bucket listing page
+RGW_LIST_PAGE_SIZE = 1000
+
+# worker threads used to fetch per-user stats concurrently; a full refresh on
+# ~1400 users drops from ~5-6 minutes (serial) to well under a minute
+USER_STATS_WORKERS = 16
 
 
 class RADOSGWCollector(object):
@@ -35,6 +45,13 @@ class RADOSGWCollector(object):
         self.timeout = timeout
         self.tag_list = tag_list
 
+        # several clients may scrape /metrics at the same time (e.g. both
+        # vmagent and a legacy Prometheus during a migration) and prometheus_
+        # client runs collect() per scrape on this single instance: serialize
+        # them, otherwise an overlapping collect resets self._prometheus_metrics
+        # / self.usage_dict while the other one is still yielding
+        self._collect_lock = threading.Lock()
+
         # helpers for default schema
         if not self.host.startswith("http"):
             self.host = "http://{0}".format(self.host)
@@ -52,6 +69,18 @@ class RADOSGWCollector(object):
             http://docs.ceph.com/docs/master/radosgw/adminops/#get-usage
         * Collect 'bucket' data:
             http://docs.ceph.com/docs/master/radosgw/adminops/#get-bucket-info
+
+        Serialized with self._collect_lock (see __init__): the collector state
+        is per-instance, so overlapping scrapes must not run collect() at the
+        same time.
+        """
+        with self._collect_lock:
+            for metric in self._collect_locked():
+                yield metric
+
+    def _collect_locked(self):
+        """
+        Gather every metric family. Must be called under self._collect_lock.
         """
 
         start = time.time()
@@ -62,7 +91,7 @@ class RADOSGWCollector(object):
         self.usage_dict = defaultdict(dict)
 
         rgw_usage = self._request_data(query="usage", args="show-summary=False")
-        rgw_bucket = self._request_data(query="bucket", args="stats=True")
+        rgw_bucket = self._get_rgw_buckets()
         rgw_users = self._get_rgw_users()
 
         # populate metrics with data
@@ -76,8 +105,7 @@ class RADOSGWCollector(object):
                 self._get_bucket_usage(bucket)
 
         if rgw_users:
-            for user in rgw_users:
-                self._get_user_info(user)
+            self._get_users_info(rgw_users)
 
         duration = time.time() - start
         self._prometheus_metrics["scrape_duration_seconds"].add_metric([], duration)
@@ -91,7 +119,10 @@ class RADOSGWCollector(object):
         """
         self.session = requests.Session()
         self.session_adapter = requests.adapters.HTTPAdapter(
-            pool_connections=10, pool_maxsize=10
+            # sized for the concurrent per-user fetch, otherwise urllib3
+            # discards connections and logs a warning on every pass
+            pool_connections=USER_STATS_WORKERS + 4,
+            pool_maxsize=USER_STATS_WORKERS + 4,
         )
         self.session.mount("http://", self.session_adapter)
         self.session.mount("https://", self.session_adapter)
@@ -434,6 +465,42 @@ class RADOSGWCollector(object):
             # Hammer junk, just skip it
             pass
 
+    def _get_rgw_buckets(self):
+        """
+        API request to get all buckets with stats.
+
+        The RGW caps the bucket listing at a fixed page size (default 1000
+        entries, rgw_list_buckets_max_entries): unlike the user list, the
+        response is a plain JSON array with no explicit "truncated"/"marker"
+        fields, so keep requesting pages with marker=<last bucket name> until
+        a page comes back not full.
+        """
+        buckets = []
+        marker = None
+
+        while True:
+            args = "stats=True"
+            if marker:
+                args += "&marker={0}".format(marker)
+
+            rgw_buckets = self._request_data(query="bucket", args=args)
+
+            if not rgw_buckets:
+                # request failed or empty listing: return what we have so far
+                break
+
+            buckets.extend(rgw_buckets)
+
+            if len(rgw_buckets) < RGW_LIST_PAGE_SIZE:
+                break
+
+            last = rgw_buckets[-1].get("bucket") if isinstance(rgw_buckets[-1], dict) else None
+            if not last:
+                break
+            marker = last
+
+        return buckets
+
     def _get_rgw_users(self):
         """
         API request to get users.
@@ -462,6 +529,25 @@ class RADOSGWCollector(object):
                 return rgw_metadata_users
 
         return users
+
+    def _get_users_info(self, users):
+        """
+        Fetch the info of every user concurrently.
+
+        A serial loop over ~1400 users takes ~5-6 minutes of one-request-at-a-
+        time admin API calls, which keeps /metrics blocked for the whole
+        duration and makes the scrape timeout / overlapping-scrape problems
+        much more likely. With a small thread pool a full pass takes seconds.
+        Failed users are skipped (they were silently missing before too).
+        """
+        with ThreadPoolExecutor(max_workers=USER_STATS_WORKERS) as pool:
+            futures = {pool.submit(self._get_user_info, user): user for user in users}
+            for future in as_completed(futures):
+                user = futures[future]
+                try:
+                    future.result()
+                except Exception as e:
+                    logging.error("user {0}: {1}: {2}".format(user, type(e).__name__, e))
 
     def _get_user_info(self, user):
         """
